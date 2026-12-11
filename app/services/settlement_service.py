@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 # [바빠 시리즈] > [바빠 시리즈 교사용]: 상품명 [교사용] 접두사 + type3 cate1 코드로 제외
 BABBA_TEACHER_PRODUCT_NAME_PREFIX = "[교사용]"
 
+# 2026년 12월 정산분부터 바스클 가입비 10만원 인상분은 정산 대상에서 제외하고 건당 1만원을 더한다.
+# 예) 60만원 → (60만 - 10만) × 30% + 1만 = 16만원
+ENROLLMENT_COMMISSION_TYPE_ID = 1
+ENROLLMENT_FEE_INCREASE_FROM = (2026, 12)
+ENROLLMENT_FEE_INCREASE_AMOUNT = 100_000
+ENROLLMENT_FIXED_BONUS = 10_000
+
 
 class SettlementService:
     """정산 데이터 관리 서비스"""
@@ -688,6 +695,42 @@ class SettlementService:
             return get_default_commission_type()
     
     @staticmethod
+    def calculate_commission_amount(
+        commission_type_id: Optional[int],
+        actual_payment: int,
+        rate: float,
+        quantity: int,
+        year: int,
+        month: int,
+    ) -> Tuple[int, Dict[str, int]]:
+        """
+        상품 1건의 정산액 계산.
+
+        기본: 실결제액 × 수수료율
+        가입비(2026-12 정산분~): (실결제액 - 10만원 × 수량) × 수수료율 + 1만원 × 수량
+
+        Returns:
+            (정산액, commission_details에 추가할 필드)
+        """
+        settlement_rate = rate / 100.0
+        is_new_enrollment_rule = (
+            commission_type_id == ENROLLMENT_COMMISSION_TYPE_ID
+            and (year, month) >= ENROLLMENT_FEE_INCREASE_FROM
+        )
+        if not is_new_enrollment_rule or actual_payment <= 0:
+            return int(actual_payment * settlement_rate), {}
+
+        units = max(quantity, 1)
+        deduction = ENROLLMENT_FEE_INCREASE_AMOUNT * units
+        fixed_bonus = ENROLLMENT_FIXED_BONUS * units
+        base = max(actual_payment - deduction, 0)
+        amount = int(base * settlement_rate) + fixed_bonus
+        return amount, {
+            'enrollment_deduction': deduction,
+            'enrollment_fixed_bonus': fixed_bonus,
+        }
+
+    @staticmethod
     def calculate_item_settlement(
         order_item: OrderItem,
         commission_rate: float,
@@ -1339,14 +1382,20 @@ class SettlementService:
                             # 포인트 사용분 = 결제액 - 실결제액
                             points_used = item_price - allocated_payment
                             
-                            # 정산액 = 실결제액 × 수수료율
-                            settlement_rate = rate / 100.0
-                            settlement_amount = int(allocated_payment * settlement_rate)
+                            settlement_amount, rule_fields = SettlementService.calculate_commission_amount(
+                                commission_type_id=comm_type_id,
+                                actual_payment=allocated_payment,
+                                rate=rate,
+                                quantity=quantity,
+                                year=settle_year,
+                                month=settle_month,
+                            )
                             
                             # 총 수수료 = rate 적용 후 commission 합계
                             total_commission += settlement_amount
                             
                             commission_details_list.append({
+                                **rule_fields,
                                 'commission_type_id': comm_type_id,
                                 'type_name': type_name,
                                 'ordernum': order.ordernum,
