@@ -62,6 +62,9 @@ from sqladmin.fields import DateField as SQLAdminDateField
 
 logger = logging.getLogger(__name__)
 
+# 운영 서버에서는 반드시 SESSION_SECRET_KEY 를 설정 (기본값은 저장소에 공개된 값)
+SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY") or "babba-api-secret-key"
+
 from app.services.monthly_settlement_summary_service import (
     MONTHLY_SETTLEMENT_SUMMARY_EXCLUDED_REGIONS,
     build_monthly_summary_row,
@@ -487,7 +490,7 @@ class AdminAuthenticationBackend(AuthenticationBackend):
     LOCKOUT_DURATION = timedelta(minutes=15)
 
     def __init__(self):
-        super().__init__(secret_key="babba-api-secret-key")
+        super().__init__(secret_key=SESSION_SECRET_KEY)
 
     async def login(self, request: StarletteRequest) -> bool:  # type: ignore[override]
         def _set_error(message: str) -> None:
@@ -3840,7 +3843,7 @@ class TeachersListView(RoleRestrictedBaseView):
 def setup_admin(app: FastAPI) -> Admin:
     """SQLAdmin 설정 - ModelView 등록 기반, 실패 시 안전한 기본 모드로 폴백"""
     # SessionMiddleware 추가 (인증 세션 관리용)
-    app.add_middleware(SessionMiddleware, secret_key="babba-api-secret-key", max_age=10 * 60)
+    app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET_KEY, max_age=10 * 60)
     
     # 템플릿 디렉토리 경로 확인
     template_path = os.path.join(os.path.dirname(__file__), "templates")

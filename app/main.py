@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, BackgroundTasks
 from sqlalchemy.orm import Session
 from typing import Optional
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -7,9 +7,9 @@ from starlette.responses import HTMLResponse
 import traceback
 import os
 import json
+import threading
 from pydantic import BaseModel
-from google.cloud import tasks_v2
-from app.database import Base, engine, get_db
+from app.database import Base, engine, get_db, SessionLocal
 from app.models import User, Product, Order, OrderItem, Member
 from app.admin import setup_admin
 from app.middleware.admin_sidebar import AdminSidebarMiddleware
@@ -37,12 +37,6 @@ from app.routes.settlement_statement import router as settlement_statement_route
 import logging
 
 logger = logging.getLogger(__name__)
-
-PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("PROJECT_ID") or "astute-window-472313-g9"
-TASKS_QUEUE_NAME = os.getenv("TASKS_QUEUE_NAME", "makeshop-sync-queue")
-TASKS_QUEUE_LOCATION = os.getenv("TASKS_QUEUE_LOCATION", "asia-northeast3")
-TASKS_BACKGROUND_PATH = os.getenv("TASKS_BACKGROUND_PATH", "/tasks/sync/makeshop/run")
-TASKS_SERVICE_ACCOUNT = os.getenv("TASKS_SERVICE_ACCOUNT")
 
 def parse_quantity(value):
     """
@@ -640,66 +634,43 @@ class MakeshopSyncTaskPayload(BaseModel):
     InquiryTimeTo: Optional[str] = None
 
 
-def _enqueue_makeshop_sync_task(base_url: str, payload: MakeshopSyncTaskPayload) -> str:
-    """Cloud Tasks 큐에 작업 추가. 서비스 계정 권한으로 실행"""
-    try:
-        from google.auth import default
-        from google.auth.transport.requests import Request
-        
-        logger.info("[CT] 자격증명 로드 및 갱신...")
-        credentials, project = default()
-        
-        # 자격증명 갱신 (권한 변경사항 반영)
-        request = Request()
-        if hasattr(credentials, 'refresh'):
-            credentials.refresh(request)
-        
-        logger.info(f"[CT] 프로젝트: {project}")
-        sa_email = getattr(credentials, "service_account_email", None)
-        if sa_email:
-            logger.info(f"[CT] ADC 서비스 계정: {sa_email}")
-        
-        client = tasks_v2.CloudTasksClient(credentials=credentials)
-        queue = client.queue_path(PROJECT_ID, TASKS_QUEUE_LOCATION, TASKS_QUEUE_NAME)
-        url = f"{base_url.rstrip('/')}{TASKS_BACKGROUND_PATH}"
-        body = json.dumps(payload.model_dump(exclude_none=True)).encode("utf-8")
-        
-        logger.info(f"[CT] 큐: {queue}, URL: {url}")
-        
-        task = {
-            "http_request": {
-                "http_method": tasks_v2.HttpMethod.POST,
-                "url": url,
-                "headers": {"Content-Type": "application/json"},
-                "body": body
-            }
-        }
+_makeshop_sync_lock = threading.Lock()
 
-        logger.info("[CT] 작업 생성...")
-        created = client.create_task(parent=queue, task=task)
-        logger.info(f"[CT] ✓ 성공: {created.name}")
-        return created.name
-        
+
+def _run_makeshop_sync_in_background(payload: MakeshopSyncTaskPayload) -> None:
+    """요청 응답 후 서버 내부에서 동기화를 실행. 동시에 두 번 실행되지 않도록 lock 사용."""
+    if not _makeshop_sync_lock.acquire(blocking=False):
+        logger.warning("[Sync] 이미 메이크샵 동기화가 실행 중이라 이번 요청은 건너뜁니다")
+        return
+    db = SessionLocal()
+    try:
+        result = _run_makeshop_sync(db, payload.InquiryTimeFrom, payload.InquiryTimeTo)
+        logger.info(f"[Sync] 백그라운드 동기화 종료: status={result.get('status')}")
     except Exception as e:
-        logger.error(f"[CT] ✗ 실패: {e}", exc_info=True)
-        raise
+        logger.error(f"[Sync] 백그라운드 동기화 실패: {e}", exc_info=True)
+    finally:
+        db.close()
+        _makeshop_sync_lock.release()
 
 
 @app.post("/tasks/sync/makeshop/trigger", tags=["Makeshop Sync"])
 def trigger_makeshop_sync(
-    request: Request,
+    background_tasks: BackgroundTasks,
     InquiryTimeFrom: Optional[str] = None,
     InquiryTimeTo: Optional[str] = None
 ):
-    base_url = f"{request.url.scheme}://{request.url.netloc}"
     payload = MakeshopSyncTaskPayload(
         InquiryTimeFrom=InquiryTimeFrom,
         InquiryTimeTo=InquiryTimeTo
     )
-    task_name = _enqueue_makeshop_sync_task(base_url, payload)
+    if _makeshop_sync_lock.locked():
+        return {
+            "status": "already_running",
+            "payload": payload.model_dump(exclude_none=True)
+        }
+    background_tasks.add_task(_run_makeshop_sync_in_background, payload)
     return {
         "status": "queued",
-        "task": task_name,
         "payload": payload.model_dump(exclude_none=True)
     }
 

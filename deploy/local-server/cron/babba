@@ -1,0 +1,17 @@
+# /etc/cron.d/babba — Cloud Scheduler 대체 (서버 시간대 Asia/Seoul 기준)
+# 설치: sudo cp deploy/local-server/cron/babba /etc/cron.d/babba && sudo chmod 644 /etc/cron.d/babba
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+API=http://127.0.0.1:8080
+
+# 메이크샵 상품·회원·주문 동기화 (매일 17:30) — 응답 후 서버 내부에서 백그라운드 실행
+30 17 * * *  root  curl -fsS -m 60 -X POST "$API/tasks/sync/makeshop/trigger" >> /var/log/babba-cron.log 2>&1
+
+# 이번 달 누적 정산 스냅샷 (매일 21:00)
+0 21 * * *   root  curl -fsS -m 1800 -X POST "$API/api/batch/settlement-daily-aggregation" -H 'Content-Type: application/json' -d '{}' >> /var/log/babba-cron.log 2>&1
+
+# 지난달 정산 집계 (매월 10일 09:00)
+0 9 10 * *   root  curl -fsS -m 1800 -X POST "$API/api/batch/settlement-monthly-aggregation" -H 'Content-Type: application/json' -d '{}' >> /var/log/babba-cron.log 2>&1
+
+# DB 백업 (매일 03:30)
+30 3 * * *   root  /opt/babba/backup-db.sh >> /var/log/babba-backup.log 2>&1
