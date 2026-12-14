@@ -32,12 +32,12 @@ BABBA_TEACHER_PRODUCT_NAME_PREFIX = "[교사용]"
 
 # 2026년 12월 정산분부터 바스클 가입비 10만원 인상분은 정산 대상에서 제외하고 건당 1만원을 더한다.
 # 예) 60만원 → (60만 - 10만) × 30% + 1만 = 16만원
-# 인상된 판매 단가(문해력/수학 60만, 혼합 78만)인 가입 상품에만 적용하고, 그 외 가입 상품은 기존 방식대로 정산한다.
+# 대상 상품 UID: 혼합형(12394318), 수학형(12394319), 문해력형(12394320)
 ENROLLMENT_COMMISSION_TYPE_ID = 1
 ENROLLMENT_FEE_INCREASE_FROM = (2026, 12)
 ENROLLMENT_FEE_INCREASE_AMOUNT = 100_000
 ENROLLMENT_FIXED_BONUS = 10_000
-ENROLLMENT_INCREASED_UNIT_PRICES = frozenset({600_000, 780_000})
+ENROLLMENT_FEE_INCREASE_PRODUCT_UIDS = frozenset({"12394318", "12394319", "12394320"})
 
 
 class SettlementService:
@@ -704,13 +704,13 @@ class SettlementService:
         quantity: int,
         year: int,
         month: int,
-        unit_price: int = 0,
+        product_uid: Optional[str] = None,
     ) -> Tuple[int, Dict[str, int]]:
         """
         상품 1건의 정산액 계산.
 
         기본: 실결제액 × 수수료율
-        인상 가입비(2026-12 정산분~, 단가 60만/78만): (실결제액 - 10만원 × 수량) × 수수료율 + 1만원 × 수량
+        인상 가입비(2026-12 정산분~, UID 12394318/19/20): (실결제액 - 10만원 × 수량) × 수수료율 + 1만원 × 수량
 
         Returns:
             (정산액, commission_details에 추가할 필드)
@@ -719,7 +719,7 @@ class SettlementService:
         is_new_enrollment_rule = (
             commission_type_id == ENROLLMENT_COMMISSION_TYPE_ID
             and (year, month) >= ENROLLMENT_FEE_INCREASE_FROM
-            and unit_price in ENROLLMENT_INCREASED_UNIT_PRICES
+            and str(product_uid or "") in ENROLLMENT_FEE_INCREASE_PRODUCT_UIDS
         )
         if not is_new_enrollment_rule or actual_payment <= 0:
             return int(actual_payment * settlement_rate), {}
@@ -1393,7 +1393,7 @@ class SettlementService:
                                 quantity=quantity,
                                 year=settle_year,
                                 month=settle_month,
-                                unit_price=unit_price,
+                                product_uid=str(getattr(item, "product_uid", "") or ""),
                             )
                             
                             # 총 수수료 = rate 적용 후 commission 합계
