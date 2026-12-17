@@ -514,10 +514,9 @@ class Settlement(Base):
     __table_args__ = (
         UniqueConstraint(
             "user_id",
-            "company_id",
             "settlement_type",
             "settlement_date",
-            name="uq_settlements_user_company_type_date",
+            name="uq_settlements_user_type_date",
         ),
     )
     
