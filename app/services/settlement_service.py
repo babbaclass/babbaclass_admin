@@ -24,6 +24,7 @@ import json
 import logging
 
 from app.settlement_tax import calc_settlement_taxes
+from app.services.settlement_dedupe import select_canonical_settlements
 
 logger = logging.getLogger(__name__)
 
@@ -197,10 +198,6 @@ class SettlementService:
                 Statement.month == month
             ).first()
             
-            if existing:
-                logger.debug(f"[SettlementService] Statement already exists: {existing.statement_number}")
-                return existing
-            
             # 2. 해당 월의 Settlement 데이터 조회
             settlements = db.query(Settlement).filter(
                 Settlement.user_id == user_id,
@@ -208,6 +205,7 @@ class SettlementService:
                 extract('year', Settlement.settlement_date) == year,
                 extract('month', Settlement.settlement_date) == month
             ).all()
+            settlements = select_canonical_settlements(settlements)
             
             if not settlements:
                 raise ValueError(f"No settlements found for user {user_id}, {year}-{month:02d}")
@@ -217,6 +215,21 @@ class SettlementService:
             deducted_tax = sum(getattr(s, 'deducted_tax', 0) or 0 for s in settlements)
             deducted_local_tax = sum(getattr(s, 'deducted_local_tax', 0) or 0 for s in settlements)
             net_amount = sum(getattr(s, 'net_settlement_amount', 0) or 0 for s in settlements)
+
+            if existing:
+                existing.company_id = company_id
+                existing.total_commission = total_commission
+                existing.deducted_tax = deducted_tax
+                existing.deducted_local_tax = deducted_local_tax
+                existing.net_amount = net_amount
+                db.add(existing)
+                for settlement in settlements:
+                    setattr(settlement, "statement_id", existing.statement_id)
+                    db.add(settlement)
+                db.commit()
+                db.refresh(existing)
+                logger.debug(f"[SettlementService] Statement refreshed: {existing.statement_number}")
+                return existing
             
             # 4. 정산서 번호: Settlement에 이미 발급된 번호를 재사용
             # (재생성 시 동일 user.code 사용자들과 seq 충돌·번호 불일치 가능)
@@ -801,6 +814,118 @@ class SettlementService:
         }
     
     @staticmethod
+    def _choose_settlement_keeper(rows, preferred_company_id: Optional[int] = None):
+        """같은 기간 정산이 여러 건이면 현재 소속 행을 우선하고, 없으면 최신 행을 남긴다."""
+        preferred = [
+            row for row in rows
+            if preferred_company_id is not None
+            and int(getattr(row, "company_id", 0) or 0) == int(preferred_company_id)
+        ]
+        pool = preferred or list(rows)
+        return max(pool, key=lambda row: int(getattr(row, "settlement_id", 0) or 0))
+
+    @staticmethod
+    def find_existing_settlement(
+        db: Session,
+        user_id: int,
+        settlement_type: str,
+        settlement_date: datetime,
+        company_id: int,
+    ) -> Optional[Settlement]:
+        """
+        같은 사용자·정산 유형·정산일의 기존 행을 찾는다.
+
+        company_id는 조회 키에 넣지 않는다. 원장 소속이 바뀐 뒤 재정산하면
+        예전 소속 행을 못 찾고 같은 달 정산을 새로 만들던 중복을 막기 위함이다.
+        """
+        rows = db.query(Settlement).filter(
+            Settlement.user_id == user_id,
+            Settlement.settlement_type == settlement_type,
+            Settlement.settlement_date == settlement_date,
+        ).all()
+        if not rows:
+            return None
+
+        keeper = SettlementService._choose_settlement_keeper(rows, company_id)
+        for row in rows:
+            if row.settlement_id != keeper.settlement_id:
+                db.delete(row)
+        db.flush()
+
+        if int(getattr(keeper, "company_id", 0) or 0) != int(company_id):
+            keeper.company_id = company_id  # type: ignore
+            db.add(keeper)
+            db.flush()
+        return keeper
+
+    @staticmethod
+    def collapse_duplicate_settlements(db: Session) -> int:
+        """
+        user_id + settlement_type + settlement_date 가 같은 중복 정산을 1건으로 정리한다.
+        현재 사용자 소속과 같은 행을 남기고, 남은 행의 company_id도 현재 소속으로 맞춘다.
+        """
+        users = {
+            int(user_id): int(company_id)
+            for user_id, company_id in db.query(User.user_id, User.company_id).all()
+            if user_id is not None and company_id is not None
+        }
+        groups: Dict[Tuple[int, str, datetime], list] = {}
+        for row in db.query(Settlement).all():
+            if not row.settlement_date:
+                continue
+            key = (int(row.user_id), str(row.settlement_type), row.settlement_date)
+            groups.setdefault(key, []).append(row)
+
+        deleted = 0
+        for (user_id, _settlement_type, _settlement_date), rows in groups.items():
+            current_company_id = users.get(user_id)
+            keeper = SettlementService._choose_settlement_keeper(rows, current_company_id)
+            extras = [row for row in rows if row.settlement_id != keeper.settlement_id]
+            for row in extras:
+                db.delete(row)
+                deleted += 1
+            if extras:
+                db.flush()
+            if current_company_id is not None and int(getattr(keeper, "company_id", 0) or 0) != current_company_id:
+                keeper.company_id = current_company_id  # type: ignore
+                db.add(keeper)
+
+        if deleted:
+            db.flush()
+            SettlementService.refresh_statement_totals(db)
+        return deleted
+
+    @staticmethod
+    def refresh_statement_totals(db: Session) -> None:
+        """정산서 금액을 남은 monthly 정산 기준으로 다시 맞춘다."""
+        from sqlalchemy import extract
+
+        statements = db.query(Statement).all()
+        for statement in statements:
+            settlements = db.query(Settlement).filter(
+                Settlement.user_id == statement.user_id,
+                Settlement.settlement_type == "monthly",
+                extract("year", Settlement.settlement_date) == statement.year,
+                extract("month", Settlement.settlement_date) == statement.month,
+            ).all()
+            settlements = select_canonical_settlements(settlements)
+            if not settlements:
+                continue
+            total_commission = sum(int(getattr(row, "total_commission", 0) or 0) for row in settlements)
+            deducted_tax, deducted_local_tax, net_amount = calc_settlement_taxes(total_commission)
+            statement.total_commission = total_commission
+            statement.deducted_tax = deducted_tax
+            statement.deducted_local_tax = deducted_local_tax
+            statement.net_amount = net_amount
+            user_company_id = db.query(User.company_id).filter(User.user_id == statement.user_id).scalar()
+            if user_company_id is not None:
+                statement.company_id = int(user_company_id)
+            db.add(statement)
+            for settlement in settlements:
+                settlement.statement_id = statement.statement_id
+                db.add(settlement)
+
+    @staticmethod
     def aggregate_completed_orders_to_settlement(
         db: Session,
         year: Optional[int] = None,
@@ -837,6 +962,10 @@ class SettlementService:
                 month = now.month
             
             logger.info(f"[SettlementService] Starting aggregation: {year}-{month:02d} ({settlement_type})")
+
+            collapsed = SettlementService.collapse_duplicate_settlements(db)
+            if collapsed:
+                logger.info(f"[SettlementService] Collapsed {collapsed} duplicate settlement rows")
             
             # 1. 결제 완료된 주문 조회
             # order_status='Y' (발송완료) 또는 'P' (부분배송) + pay_status='Y' (결제완료)
@@ -1248,13 +1377,14 @@ class SettlementService:
                     else:  # yearly
                         settlement_date = datetime(settle_year, 1, 1)
                     
-                    # 기존 Settlement 확인
-                    existing = db.query(Settlement).filter(
-                        Settlement.user_id == user_id,
-                        Settlement.company_id == company_id,
-                        Settlement.settlement_type == settlement_type,
-                        Settlement.settlement_date == settlement_date,
-                    ).first()
+                    # 소속이 바뀌어도 같은 사용자·유형·정산일의 행을 갱신한다.
+                    existing = SettlementService.find_existing_settlement(
+                        db=db,
+                        user_id=user_id,
+                        settlement_type=settlement_type,
+                        settlement_date=settlement_date,
+                        company_id=company_id,
+                    )
                     
                     # 수수료 계산 (OrderItem별로 cate1 기반 계산)
                     # Order별로 처리 (실결제액 비율 배분을 위해)
@@ -1441,6 +1571,7 @@ class SettlementService:
                     
                     if existing:
                         # 업데이트
+                        existing.company_id = company_id  # type: ignore
                         existing.total_commission = total_commission  # type: ignore
                         existing.deducted_tax = deducted_tax  # type: ignore
                         existing.deducted_local_tax = deducted_local_tax  # type: ignore
